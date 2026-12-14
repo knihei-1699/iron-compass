@@ -1,7 +1,7 @@
 import {lifts} from '../types'
 import type {Exercise, Workout} from '../types'
 import {forExercise} from './analysis'
-import {estimatedMax, volume} from './training'
+import {estimatedMax, strengthSets, volume} from './training'
 
 export function offsetDate(date:string, days:number) {
   const value = new Date(date + 'T00:00:00Z')
@@ -30,9 +30,9 @@ export function monthlyVolume(history:Workout[],date:string) {
   return during(history,date.slice(0,7)+'-01',date).reduce((sum,w)=>sum+volume(w.sets),0)
 }
 export function exerciseSeries(history:Workout[],id:string) {
-  return history.filter(w=>w.session.status==='finished').sort((a,b)=>a.session.date.localeCompare(b.session.date) ||
+  return history.filter(w=>w.session.status==='finished' && w.session.mode!=='quality' && !w.session.interrupted).sort((a,b)=>a.session.date.localeCompare(b.session.date) ||
     a.session.createdAt.localeCompare(b.session.createdAt)).flatMap(w=>{
-    const sets = forExercise(w,id)
+    const sets = strengthSets(forExercise(w,id))
     if (!sets.length) return []
     const top = [...sets].sort((a,b)=>(b.weight ?? 0)-(a.weight ?? 0) || (b.reps ?? 0)-(a.reps ?? 0))[0]
     const singles = sets.filter(s=>s.reps===1).map(s=>s.weight ?? 0)

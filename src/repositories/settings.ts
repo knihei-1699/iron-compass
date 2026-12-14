@@ -30,10 +30,11 @@ export function settingsRepository(db:CompassDatabase) {
   }
 }
 export async function removeExercise(db:CompassDatabase,id:string) {
-  await db.transaction('rw', [db.exercises, db.templates, db.sessions, db.records, db.recommendations, db.coachMenus], async () => {
+  await db.transaction('rw', [db.settings, db.exercises, db.templates, db.sessions, db.records, db.recommendations, db.coachMenus], async () => {
     if (['bench','squat','deadlift'].includes(id)) throw Error('BIG3の種目は削除できません。')
     const [templates,sessions,recommendations] = await Promise.all([db.templates.toArray(),db.sessions.toArray(),db.recommendations.toArray()])
-    if ([...templates,...recommendations].some(t => t.items.some(item => item.exerciseId === id)) ||
+    const archived=(await db.settings.get('main'))!.archives.flatMap(a=>a.templates)
+    if ([...templates,...archived,...recommendations].some(t => t.items.some(item => item.exerciseId === id || item.alternative===id)) ||
         (await db.coachMenus.toArray()).some(m=>m.menu.exercises.some(e=>e.exerciseId===id || e.alternatives.includes(id))) ||
         sessions.some(s => s.exercises.some(item => item.exerciseId === id)) ||
         await db.records.where('exerciseId').equals(id).count()) throw Error('メニュー、記録、または自己ベストから参照されている種目です。')

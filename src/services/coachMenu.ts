@@ -1,8 +1,8 @@
-import type {Exercise,GymEquipment,Rotation,Workout} from '../types'
-import {rotations} from '../types'
+import type {Exercise,GymEquipment,Rotation,Workout,WorkoutTemplate} from '../types'
+
 import type {DailyCondition,SuggestedExercise,SuggestedMenu} from '../types/coach'
-import {equipmentAvailable,latestSets,planMinutes} from './planning'
-import {daysBetween} from './growth'
+import {equipmentAvailable,prescription,planMinutes} from './planning'
+
 import {inRange} from './training'
 const row = (value:unknown):value is Record<string,unknown> => !!value && typeof value==='object' && !Array.isArray(value)
 const text = (value:unknown,max=1000):value is string => typeof value==='string' && value.trim().length>0 && value.length<=max
@@ -13,7 +13,7 @@ export function parseMenu(raw:string,exercises:Exercise[]):SuggestedMenu {
   let value:unknown
   try {value=JSON.parse(stripped)} catch {throw Error('JSONの形式を確認してください。')}
   if (!row(value) || value.schemaVersion!==1 || !text(value.menuName,120) || !text(value.summary) ||
-    !rotations.some(r=>r===value.rotationType) || !inRange(value.estimatedDurationMinutes,1,600,true) ||
+    !text(value.rotationType,30) || !inRange(value.estimatedDurationMinutes,1,600,true) ||
     !list(value.warnings) || !Array.isArray(value.exercises) || value.exercises.length<1 || value.exercises.length>20) {
     throw Error('メニューの版、名称、ローテーション、所要時間、概要、種目または注意事項が無効です。')
   }
@@ -41,7 +41,7 @@ export function parseMenu(raw:string,exercises:Exercise[]):SuggestedMenu {
 }
 
 export function menuIssues(menu:SuggestedMenu,context:{
-  exercises:Exercise[]; equipment:GymEquipment[]; history:Workout[]; date:string; minutes:number; rotation:Rotation; pain?:string;condition?:DailyCondition;
+  exercises:Exercise[]; equipment:GymEquipment[]; history:Workout[]; date:string; minutes:number; rotation:Rotation; template?:WorkoutTemplate; pain?:string;condition?:DailyCondition;
 }) {
   const issues:string[]=[]
   if (context.pain?.trim()) issues.push('痛み・違和感が入力されているため、負荷付きメニューの登録・開始を保留します。')
@@ -52,18 +52,13 @@ export function menuIssues(menu:SuggestedMenu,context:{
       const ex=context.exercises.find(e=>e.id===id)
       if (!ex || !equipmentAvailable(ex,context.equipment)) issues.push((ex?.name ?? id)+' の設備が利用できるか確認してください。')
     }
-    const prior = latestSets(context.history,item.exerciseId,context.date)
-    const weights=prior?.sets.map(s=>s.weight ?? 0) ?? []
-    const ceiling=weights.length ? Math.min(...weights) : 0
-    const qualified=!!prior && daysBetween(prior.date,context.date)<=14 && prior.sets.length>=item.sets && prior.sets.every(s=>s.effortType==='RIR' &&
-      s.effort!==null && s.effort>=3 && (s.reps ?? 0)>=item.reps && s.weight===ceiling)
     const exercise=context.exercises.find(e=>e.id===item.exerciseId)
     const c=context.condition
     const soreness=Object.entries(c?.soreness ?? {}).find(([muscle])=>muscle===exercise?.muscle)?.[1] ?? 0
     const reduced=!!c && (c.fatigue>=4 || c.sleep<6 || c.stress>=4 || soreness>=2 || (exercise?.muscle==='脚' && !!c.sports.trim()))
-    const excess=prior?.sets.some(s=>s.effort!==null && (s.effortType==='RIR' ? s.effort<2 : s.effort>8))
-    const cap=reduced || excess ? Math.floor(ceiling*0.9*2)/2 :
-      qualified && ceiling>=20 ? ceiling+Math.min(2.5,Math.floor(ceiling*0.05*2)/2) : ceiling
+    const cap=prescription(context.history,item.exerciseId,context.date,context.template).weight(reduced) ?? 0
+    const planned=context.template?.items.find(i=>i.exerciseId===item.exerciseId)
+    if(planned?.required && item.restSeconds<(planned.restSeconds ?? 0)) issues.push('主要種目の休憩時間を確保してください。')
     if (soreness>=4) issues.push((exercise?.name ?? item.exerciseId)+' は筋肉痛の入力を踏まえて見送ってください。')
     if (item.weightKg!==null && item.weightKg>cap) issues.push((exercise?.name ?? item.exerciseId)+' の重量は前回実績と当日の状態を基準に下げるか、未指定にしてください。')
   }

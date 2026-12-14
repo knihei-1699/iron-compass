@@ -38,7 +38,7 @@ export function Coach({catalog,condition,history,template,menus,replies,register
   const local=gym && validMinutes ? suggest({template,exercises:catalog.exercises,equipment,history,condition,minutes,
     priorities:catalog.profile.priorities,date:today,interval:catalog.settings.interval}) : undefined
   const validate=(menu:SuggestedMenu)=>menuIssues(menu,{exercises:catalog.exercises,equipment,history,date:today,
-    minutes:minutes ?? 0,rotation:template.rotation,pain:condition?.pain,condition})
+    minutes:minutes ?? 0,template,rotation:template.rotation,pain:condition?.pain,condition})
   const issues=preview ? validate(preview) : []
   const attempt=(action:()=>void)=>{
     try {setStatus('');action()} catch (e) {setStatus((e as Error).message)}

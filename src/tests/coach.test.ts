@@ -47,7 +47,7 @@ it('日付でコンディションを更新し、提案と回答を含む新形�
   await saveCondition(db,first)
   await saveCondition(db,condition({sleep:7.5,soreness:{胸:2},weight:81.5}))
   await saveReply(db,date,'review','保存するレビュー')
-  await registerMenu(db,{date,gymId,source:'ai',menu:sampleMenu},40)
+  await registerMenu(db,{date,gymId,source:'ai',menu:{...sampleMenu,rotationType:'B'}},40)
   const [saved]=(await loadCoach(db)).conditions
   expect(saved).toMatchObject({id:first.id,sleep:7.5,weight:81.5,soreness:{胸:2}})
   expect(await db.conditions.count()).toBe(1)

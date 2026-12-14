@@ -1,5 +1,6 @@
 import type { CompassDatabase } from '../db'
-import { lifts, rotations } from '../types'
+import {initialize} from '../db/seed'
+import { lifts } from '../types'
 import { validDate } from '../utils/date'
 import { inRange } from './training'
 import { validCondition } from './readiness'
@@ -23,6 +24,19 @@ const timestamp = (v: unknown) => string(v) && Number.isFinite(Date.parse(v))
 const oneOf = (v: unknown, options: readonly string[]) => string(v) && options.includes(v)
 const maybe = (v: unknown, min: number, max: number, integer = false) => v === null || inRange(v,min,max,integer)
 const plan = (v: unknown) => Array.isArray(v) && v.every(item => object(item) && id(item.exerciseId) && inRange(item.sets,1,30,true) && inRange(item.reps,1,1000,true))
+function validProgram(program:unknown,templates:Row[],known:(item:Row)=>boolean){
+  return object(program) && id(program.id) && id(program.name) && inRange(program.weekly,1,30,true) &&
+    Array.isArray(program.order) && program.order.length===templates.length && new Set(program.order).size===templates.length &&
+    program.order.includes(program.initial) && program.order.every(key=>id(key) && key.length<=30 && templates.some(t=>object(t) && t.rotation===key)) &&
+    (program.handover===undefined || (Array.isArray(program.handover) && program.handover.every(h=>object(h) && validDate(h.date) && id(h.rotation)))) &&
+    templates.every(t=>id(t.id) && checks.templates(t) && timestamp(t.createdAt) && timestamp(t.updatedAt) &&
+      (t.programId===undefined || t.programId===program.id) && [t.purpose,t.intensity].every(v=>v===undefined || string(v)) &&
+      (t.items as Row[]).every(i=>(i.minReps===undefined || inRange(i.minReps,1,1000,true)) &&
+        (i.minSets===undefined || inRange(i.minSets,1,30,true)) && (i.maxSets===undefined || inRange(i.maxSets,1,30,true)) &&
+        known(i) && (i.alternative===undefined || known({exerciseId:i.alternative})) &&
+        (i.weightKg===undefined || maybe(i.weightKg,0,1000)) && (i.restSeconds===undefined || inRange(i.restSeconds,30,600,true)) &&
+        (i.targetRIR===undefined || inRange(i.targetRIR,2,5)) && (i.cue===undefined || string(i.cue))))
+}
 const checks: Record<TableName, (row: Row) => boolean> = {
   profiles:r => inRange(r.height,50,300) && inRange(r.weight,10,600) && [r.experience,r.purpose,r.priorities,r.policy].every(string),
   goals:r => inRange(r.total,1,3000) && object(r.targets) && lifts.every(lift => Object.hasOwn(r.targets as Row,lift) && maybe((r.targets as Row)[lift],1,1000)),
@@ -30,12 +44,19 @@ const checks: Record<TableName, (row: Row) => boolean> = {
     (Array.isArray(r.requiredEquipment) && r.requiredEquipment.every(id))),
   gyms:r => id(r.name),
   equipment:r => id(r.gymId) && id(r.name) && typeof r.available === 'boolean',
-  templates:r => id(r.name) && oneOf(r.rotation,rotations) && plan(r.items),
-  sessions:r => validDate(r.date) && oneOf(r.rotation,rotations) && id(r.name) && string(r.gymId) && oneOf(r.status,['draft','finished']) &&
-    Array.isArray(r.exercises) && r.exercises.every(item => object(item) && id(item.id) && id(item.exerciseId) && string(item.note) &&
+  templates:r => id(r.name) && id(r.rotation) && plan(r.items),
+  sessions:r => (r.venue===undefined || string(r.venue)) &&
+    (r.sourceTotals===undefined || (object(r.sourceTotals) && inRange(r.sourceTotals.reps,0,1e8,true) && inRange(r.sourceTotals.volume,0,1e12))) &&
+    (r.condition===undefined || (object(r.condition) && inRange(r.condition.fatigue,1,5) && string(r.condition.pain) && string(r.condition.sports))) &&
+    (r.cycleOrder===undefined || (Array.isArray(r.cycleOrder) && r.cycleOrder.every(id))) &&
+    (r.original===undefined || plan(r.original)) && [r.advance,r.interrupted].every(v=>v===undefined || typeof v==='boolean') &&
+    validDate(r.date) && id(r.rotation) && id(r.name) && string(r.gymId) && oneOf(r.status,['draft','finished']) &&
+    Array.isArray(r.exercises) && r.exercises.every(item => object(item) && id(item.id) && id(item.exerciseId) && string(item.note) && (item.sourceName===undefined || string(item.sourceName)) && (item.cue===undefined || string(item.cue)) &&
       (item.restSeconds===undefined || inRange(item.restSeconds,30,600,true))) &&
     new Set(r.exercises.map(item => item.id)).size === r.exercises.length,
-  sets:r => id(r.sessionId) && id(r.itemId) && [r.weight,r.reps,r.effort].every(v => v === null || (typeof v === 'number' && Number.isFinite(v))) &&
+  sets:r => [r.form,r.range].every(v=>v===undefined || oneOf(v,['good','poor'])) &&
+    (r.note===undefined || string(r.note)) && [r.limited,r.speed,r.backoff].every(f=>f===undefined || typeof f==='boolean') &&
+    (r.load===undefined || oneOf(r.load,['body','added','single','total','unknown'])) && id(r.sessionId) && id(r.itemId) && [r.weight,r.reps,r.effort].every(v => v === null || (typeof v === 'number' && Number.isFinite(v))) &&
     (r.position === undefined || inRange(r.position,0,Number.MAX_SAFE_INTEGER,true)) &&
     oneOf(r.effortType,['RPE','RIR']) && oneOf(r.kind,['work','warmup']) && typeof r.done === 'boolean',
   readiness:r => validDate(r.date) && inRange(r.minutes,1,600,true) && string(r.gymId) && inRange(r.sleep,0,24) &&
@@ -62,15 +83,20 @@ export function parseBackup(text: string) {
   const has = (table: TableName, key: string, value: unknown) => rows[table].some(row => row[key] === value)
   const knownGym = (value: unknown) => value === '' || has('gyms','id',value)
   const knownExercise = (item: Row) => has('exercises','id',item.exerciseId)
+  const settings=rows.settings[0]
+  const invalidProgram=settings?.program===undefined
+    ? !rows.templates.length || new Set(rows.templates.map(t=>t.rotation)).size!==rows.templates.length
+    : !validProgram(settings.program,rows.templates,knownExercise) || !Array.isArray(settings.archives) ||
+      settings.archives.some(a=>!object(a) || !Array.isArray(a.templates) || !validProgram(a.program,a.templates,knownExercise))
   const invalidReferences =
     !['profiles','goals','settings'].every(name => rows[name as TableName].length === 1 && has(name as TableName,'id','main')) ||
     !lifts.every(lift => has('exercises','id',lift)) ||
-    rows.templates.length !== 3 || !rotations.every(rotation => has('templates','rotation',rotation)) ||
+    invalidProgram ||
     [...rows.templates,...rows.recommendations].some(row => !(row.items as Row[]).every(knownExercise)) ||
     rows.equipment.some(row => !has('gyms','id',row.gymId)) ||
     rows.sessions.filter(row => row.status === 'draft').length > 1 ||
     rows.sessions.some(row => !knownGym(row.gymId) || !(row.exercises as Row[]).every(knownExercise) ||
-      (row.status === 'finished' && !rows.sets.some(set => set.sessionId === row.id && set.done))) ||
+      (row.status === 'finished' && !row.interrupted && !rows.sets.some(set => set.sessionId === row.id && set.done))) ||
     rows.sets.some(set => {
       const session = rows.sessions.find(row => row.id === set.sessionId)
       return !session || !(session.exercises as Row[]).some(item => item.id === set.itemId) ||
@@ -99,6 +125,7 @@ export async function restoreBackup(db: CompassDatabase, text: string) {
       await db.table(name).clear()
       await db.table(name).bulkAdd(data[name])
     }
+    await initialize(db)
   })
 }
 export function download(file:File) {

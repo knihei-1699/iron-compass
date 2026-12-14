@@ -5,9 +5,11 @@ import {NumberInput,TextInput,move} from '../components/ui'
 import {db} from '../db'
 import {entity} from '../db/seed'
 import {settingsRepository} from '../repositories/settings'
+import {setRatings} from '../services/training'
+import {mergeHistory} from '../services/mergeHistory'
 import {csvCell,download,exportBackup,parseBackup,restoreBackup} from '../services/backup'
-import {localDate} from '../utils/date'
-import {requiredEquipment} from '../services/planning'
+import {localDate,validDate} from '../utils/date'
+import {requiredEquipment,planMinutes} from '../services/planning'
 import {liftLabels,lifts} from '../types'
 import type {AppSettings,Exercise,Gym,GymEquipment,PersonalRecord,TrainingGoal,UserProfile,Workout,WorkoutTemplate} from '../types'
 const repository = settingsRepository(db)
@@ -35,6 +37,68 @@ function MasterRow({name,extra,onSave,onDelete}: {
       {name && <button onClick={onDelete}>削除</button>}</div>
   </div>
 }
+function ProgramForm({settings,templates,run}:Props){
+  const [program,setProgram]=useState(settings.program)
+  const [code,setCode]=useState('')
+  const [name,setName]=useState('')
+  const save=(next:AppSettings['program'],menus:WorkoutTemplate[],archives=settings.archives)=>run(async()=>{
+    if(!next.name.trim() || !Number.isInteger(next.weekly) || next.weekly<1 || next.weekly>30 ||
+       !next.order.length || new Set(next.order).size!==next.order.length || next.order.some(id=>!id.trim() || id.length>30))
+      throw Error('プログラム名・週間目標・重複のないメニューIDを確認してください。')
+    await db.transaction('rw',db.settings,db.templates,db.sessions,async()=>{
+      if(await db.sessions.where('status').equals('draft').count()) throw Error('記録を終了してから変更してください。')
+      await db.templates.clear()
+      await db.templates.bulkAdd(menus)
+      await repository.saveSettings({...settings,program:next,archives})
+    })
+  },'プログラムを保存しました。')
+  const switchTo=(entry:AppSettings['archives'][number])=>save(entry.program,entry.templates,
+    [...settings.archives.filter(a=>a.program.id!==entry.program.id),{program:settings.program,templates}])
+  return <>
+    <TextInput label="プログラム名" value={program.name} onChange={name=>setProgram({...program,name})}/>
+    <NumberInput label="週間目標（回）" min={1} max={30} value={program.weekly} onChange={weekly=>setProgram({...program,weekly:weekly ?? 0})}/>
+    <p>実施順 · {program.order.join(' → ')}</p>
+    {program.order.map((id,i)=><div key={id} className="split"><b>{id}</b><div className="actions">
+      <button disabled={!i} onClick={()=>setProgram({...program,order:move(program.order,i,-1)})}>上へ</button>
+      <button disabled={i===program.order.length-1} onClick={()=>setProgram({...program,order:move(program.order,i,1)})}>下へ</button>
+      <button disabled={program.order.length===1} onClick={()=>{
+        const order=program.order.filter(x=>x!==id)
+        setProgram({...program,order,initial:program.initial===id?order[0]:program.initial})
+      }}>外す</button>
+    </div></div>)}
+    <TextInput label="追加するメニューID" value={code} onChange={setCode}/>
+    <button disabled={!code.trim() || program.order.includes(code.trim())} onClick={()=>{setProgram({...program,order:[...program.order,code.trim()]});setCode('')}}>追加</button>
+    <details><summary>実施日の引継ぎ（任意）</summary>
+      <p>実績のセットは作成しません。反映するにはサイクルを保存してください。</p>
+      {program.handover?.map((h,i)=><p key={i}>{h.date} · {h.rotation} {h.extra && '臨時'}</p>)}
+      <label>引継ぎJSON<input type="file" accept=".json,application/json" onChange={e=>{
+        const file=e.target.files?.[0]
+        e.target.value=''
+        if(file) void file.text().then(text=>{
+          const rows=JSON.parse(text)
+          if(!Array.isArray(rows) || !rows.every(h=>h && validDate(h.date) && program.order.includes(h.rotation) &&
+            (h.extra===undefined || typeof h.extra==='boolean'))) throw Error()
+          setProgram({...program,handover:rows.map(({date,rotation,extra})=>({date,rotation,extra}))})
+        }).catch(()=>alert('実施日とメニューIDの形式を確認してください。'))
+      }}/></label>
+    </details>
+    <label>開始位置（進行記録がない場合）<select value={program.initial} onChange={e=>setProgram({...program,initial:e.target.value})}>
+      {program.order.map(id=><option key={id}>{id}</option>)}</select></label>
+    <button className="primary" onClick={()=>{
+      if(templates.some(t=>!program.order.includes(t.rotation)) && !confirm('外したメニューの設定を削除します。実績は残ります。保存しますか？')) return
+      save(program,program.order.map(rotation=>templates.find(t=>t.rotation===rotation) ??
+        {...entity(),rotation,programId:program.id,name:rotation,items:[]}))
+    }}>サイクルを保存</button>
+    <h3>プログラム切り替え</h3>
+    <TextInput label="新しいプログラム名" value={name} onChange={setName}/>
+    <button disabled={!name.trim()} onClick={()=>{
+      const id=crypto.randomUUID()
+      switchTo({program:{...settings.program,id,name:name.trim(),handover:undefined,initial:settings.program.order[0]},
+        templates:templates.map(t=>({...t,programId:id}))})
+    }}>保存済みの構成を複製して開始</button>
+    {settings.archives.map(a=><button key={a.program.id} onClick={()=>switchTo(a)}>{a.program.name} に戻す</button>)}
+  </>
+}
 function TemplateForm({template,exercises,run}: {template:WorkoutTemplate;exercises:Exercise[];run:Run}) {
   const [value,setValue] = useState(template)
   const [addition,setAddition] = useState('')
@@ -43,12 +107,24 @@ function TemplateForm({template,exercises,run}: {template:WorkoutTemplate;exerci
     await repository.saveTemplate({...value,name:value.name.trim()})
   }, 'メニューを保存しました。')}>
     <TextInput label={'メニュー ' + template.rotation} value={value.name} onChange={name => setValue({...value,name})}/>
+    <TextInput label="目的" value={value.purpose ?? ''} onChange={purpose=>setValue({...value,purpose})}/>
+    <TextInput label="強度" value={value.intensity ?? ''} onChange={intensity=>setValue({...value,intensity})}/>
+    <label>評価方針<select value={value.mode ?? 'strength'} onChange={e=>setValue({...value,mode:e.target.value as WorkoutTemplate['mode']})}>
+      <option value="strength">筋力・筋肥大</option><option value="quality">動作品質・持久力</option></select></label>
+    <p>上から優先順 · 約 {planMinutes(value.items.map(i=>({...i,restSeconds:i.restSeconds ?? 120})))} 分</p>
     {value.items.map((item,index) => {
       const patch = (data:Partial<typeof item>) => setValue({...value,items:value.items.map((entry,i) => i === index ? {...entry,...data}:entry)})
       return <div className="master-row" key={index}>
-        <strong>{exercises.find(ex => ex.id === item.exerciseId)?.name}</strong><div className="form-grid">
-          <NumberInput label="セット" value={item.sets} onChange={sets => patch({sets:sets ?? 0})} min={1} max={30}/>
-          <NumberInput label="回数" value={item.reps} onChange={reps => patch({reps:reps ?? 0})} min={1} max={1000}/>
+        <strong>{exercises.find(ex => ex.id === item.exerciseId)?.name}</strong>
+        {item.minReps && <p>目安 {item.minReps===item.reps?'':item.minReps+'〜'}{item.reps}回 × {item.minSets && item.minSets!==(item.maxSets ?? item.sets)?item.minSets+'〜':''}{item.maxSets ?? item.sets}セット</p>}<div className="form-grid">
+          <NumberInput label="目標重量 kg" value={item.weightKg ?? null} onChange={weightKg=>patch({weightKg})} min={0} max={1000} step="any"/>
+          <NumberInput label="休憩（秒）" value={item.restSeconds ?? null} onChange={v=>patch({restSeconds:v ?? undefined})} min={30} max={600}/>
+          <NumberInput label="目標RIR" value={item.targetRIR ?? null} onChange={v=>patch({targetRIR:v ?? undefined})} min={2} max={5}/>
+          <TextInput label="動作の注意点" value={item.cue ?? ''} onChange={cue=>patch({cue})}/>
+          <label>区分<select value={item.required?'main':'sub'} onChange={e=>patch({required:e.target.value==='main'})}><option value="main">必須</option><option value="sub">省略可</option></select></label>
+          <label>代替種目<select value={item.alternative ?? ''} onChange={e=>patch({alternative:e.target.value || undefined})}><option value="">なし</option>{exercises.filter(e=>e.id!==item.exerciseId).map(e=><option value={e.id} key={e.id}>{e.name}</option>)}</select></label>
+          <NumberInput label="セット" value={item.sets} onChange={sets => patch({sets:sets ?? 0,minSets:undefined,maxSets:undefined})} min={1} max={30}/>
+          <NumberInput label="回数" value={item.reps} onChange={reps => patch({reps:reps ?? 0,minReps:undefined})} min={1} max={1000}/>
         </div><div className="actions">
           <button type="button" disabled={index === 0} onClick={() => setValue({...value,items:move(value.items,index,-1)})}>上へ</button>
           <button type="button" disabled={index === value.items.length - 1} onClick={() => setValue({...value,items:move(value.items,index,1)})}>下へ</button>
@@ -133,8 +209,9 @@ export function Settings(props:Props) {
         onDelete={() => {if (confirm('この種目を削除しますか？')) run(() => repository.removeExercise(ex.id),'種目を削除しました。')}}/>
         <ExerciseEquipment exercise={ex} run={run}/></details>)}
     </Panel>
-    <Panel title="A / B / C メニュー">
-      {templates.map(template => <details className="master-row" key={template.id}><summary>{template.name}</summary><TemplateForm {...{template,exercises,run}}/></details>)}
+    <Panel title="プログラム・サイクル"><ProgramForm key={props.settings.updatedAt} {...props}/></Panel>
+    <Panel title="メニュー・種目設定">
+      {templates.map(template => <details className="master-row" key={props.settings.program.id+template.id}><summary>{template.rotation} · {template.name}</summary><TemplateForm {...{template,exercises,run}}/></details>)}
     </Panel>
     <Panel title="インターバルタイマー"><SaveForm save={() => run(async () => {
       if (interval === null || !Number.isInteger(interval) || interval < 5 || interval > 3600) throw Error('5〜3600秒の整数を入力してください。')
@@ -151,9 +228,9 @@ export function Settings(props:Props) {
         setFileStatus('')
       })}><Download size={18}/>JSON バックアップ</button>
       <button onClick={() => {
-        const rows = [['日付','メニュー','ジム','種目','種類','重量kg','回数','強度方式','強度','メモ'],...history.flatMap(w => w.session.exercises.flatMap(item =>
+        const rows = [['日付','メニュー','ジム','種目','種類','重量kg','回数','強度方式','強度','メモ','セットメモ','重量区分','可動域・完遂注意','速度重視','フォーム','可動域'],...history.flatMap(w => w.session.exercises.flatMap(item =>
           w.sets.filter(s => s.itemId === item.id && s.done).map(s => [w.session.date,w.session.name,gyms.find(g => g.id === w.session.gymId)?.name,
-            exercises.find(ex => ex.id === item.exerciseId)?.name,s.kind === 'work' ? '本セット' : 'ウォームアップ',s.weight,s.reps,s.effortType,s.effort,item.note])))]
+            exercises.find(ex => ex.id === item.exerciseId)?.name,s.kind==='warmup'?'ウォームアップ':s.backoff?'バックオフ':'本セット',s.weight,s.reps,s.effort===null?'':s.effortType,s.effort,item.note,s.note,s.load,s.limited,s.speed,s.form && setRatings.form[s.form],s.range && setRatings.range[s.range]])))]
         setFileOutput(new File(['\uFEFF' + rows.map(row => row.map(csvCell).join(',')).join('\r\n')],
           'iron-compass-' + localDate() + '.csv',{type:'text/csv'}))
         setFileStatus('')
@@ -169,6 +246,15 @@ export function Settings(props:Props) {
           })}}>共有・ファイルに保存</button>}
       </div>
     </div>}
+    <label>履歴だけ追加（JSON）<input type="file" accept=".json,application/json" onChange={e=>{
+      const file=e.target.files?.[0]
+      e.target.value=''
+      if(file) run(async()=>{
+        const count=await mergeHistory(db,await file.text())
+        setFileStatus(count+'日分の履歴を追加しました。登録済みの日は変更していません。')
+      })
+    }}/></label>
+    <p>同じ日付の記録と下書きはスキップします。プロフィールや設定は変わりません。</p>
     <label><span><Upload size={16}/> JSON 復元ファイル</span><input type="file" accept=".json,application/json" onChange={e => {
       const file = e.target.files?.[0]
       e.target.value = ''

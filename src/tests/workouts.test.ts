@@ -34,6 +34,8 @@ describe('ワークアウト', () => {
   })
   it('DBを開き直しても下書きとセット順が保持される',async () => {
     const draft = await example(false)
+    expect(draft.sets.every(set=>set.effortType==='RIR')).toBe(true)
+    draft.sets[0].effortType='RPE'
     await saveWorkout(db,draft)
     const name = db.name
     db.close()
@@ -41,16 +43,17 @@ describe('ワークアウト', () => {
     await initialize(db)
     const [saved] = await loadWorkouts(db)
     expect(saved.session.status).toBe('draft')
+    expect(saved.sets[0].effortType).toBe('RPE')
     expect(saved.sets.map(set => set.id)).toEqual(draft.sets.map(set => set.id))
     expect(saved.sets[0].weight).toBe(100)
   })
-  it('日付に間があっても完了した記録でA→B→C→Aと進む',async () => {
-    expect(nextRotation([])).toBe('A')
+  it('日付に間があっても完了した記録でA→B→C→Jと進む',async () => {
+    expect(nextRotation([])).toBe('B')
     const workout = await example()
     expect(nextRotation([workout.session])).toBe('B')
     const b = {...workout.session,rotation:'B' as const,date:'2099-01-01'}
-    expect(nextRotation([b,workout.session])).toBe('C')
-    expect(nextRotation([{...b,rotation:'C',date:'2099-02-03'},b])).toBe('A')
+    expect(nextRotation([b,workout.session],undefined,'2099-01-01')).toBe('C')
+    expect(nextRotation([{...b,rotation:'C',date:'2099-02-03'},b],undefined,'2099-02-03')).toBe('J')
     expect(nextRotation([{...b,status:'draft'},workout.session])).toBe('B')
   })
   it('負の重量、小数・ゼロの回数、完了時の未入力を拒否する',async () => {

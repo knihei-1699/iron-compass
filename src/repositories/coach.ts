@@ -16,15 +16,18 @@ export async function saveCondition(db:CompassDatabase,value:DailyCondition) {
 }
 export async function registerMenu(db:CompassDatabase,input:Omit<SavedMenu,'id'|'createdAt'|'updatedAt'>,minutes:number) {
   if (!validDate(input.date) || !Number.isInteger(minutes) || minutes<5 || minutes>180) throw Error('日付・利用可能時間を確認してください。')
-  return db.transaction('rw',[db.coachMenus,db.exercises,db.equipment,db.gyms,db.conditions,db.sessions,db.sets],async ()=>{
+  return db.transaction('rw',[db.settings,db.templates,db.coachMenus,db.exercises,db.equipment,db.gyms,db.conditions,db.sessions,db.sets],async ()=>{
     const [exercises,equipment,gym,condition,history] = await Promise.all([
       db.exercises.toArray(),db.equipment.where('gymId').equals(input.gymId).toArray(),db.gyms.get(input.gymId),
       db.conditions.where('date').equals(input.date).first(),loadWorkouts(db),
     ])
     if (!gym) throw Error('利用ジムを選択してください。')
     const menu=parseMenu(JSON.stringify(input.menu),exercises)
-    const issues=menuIssues(menu,{exercises,equipment,history,date:input.date,minutes,
-      rotation:nextRotation(history.map(w=>w.session)),pain:condition?.pain,condition})
+    const program=(await db.settings.get('main'))!.program
+    const rotation=nextRotation(history.map(w=>w.session),program,input.date)
+    const template=await db.templates.where('rotation').equals(rotation).first()
+    const issues=menuIssues(menu,{template,exercises,equipment,history,date:input.date,minutes,
+      rotation,pain:condition?.pain,condition})
     if (issues.length) throw Error(issues.join(' '))
     const saved={...entity(),...input,menu}
     await db.coachMenus.add(saved)
